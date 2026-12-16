@@ -1,0 +1,28 @@
+name: Read-only EYE Notes acceptance
+on:
+  push:
+    paths:
+      - .github/workflows/eye-vpc-final-check.yml
+  workflow_dispatch:
+permissions: {}
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Verify real public Notes response without credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          status=$(curl -sS --max-time 20 --connect-timeout 8 --proto '=https' -H 'Cache-Control: no-cache' -o /tmp/notes.html -w '%{http_code}' "https://eye-vps-vpc.magic616star666.workers.dev/notes/?_eye_check=$(date +%s)")
+          echo "Fresh GET HTTP $status"
+          test "$status" = 200
+          python3 - <<'PY'
+          from pathlib import Path
+          s=Path('/tmp/notes.html').read_text(errors='replace').lower()
+          for marker in ('new note','your notes'):
+              ok=marker in s
+              print(f'Notes marker {marker}: {ok}')
+              assert ok
+          print('EYE Notes acceptance PASS')
+          PY
