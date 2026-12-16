@@ -1,0 +1,70 @@
+name: Deploy dedicated EYE VPC Worker
+on:
+  push:
+    paths:
+      - .github/workflows/eye-vpc-deploy.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: dedicated-eye-vpc-deploy
+  cancel-in-progress: false
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+      VPC_SERVICE_ID: ${{ secrets.VPC_SERVICE_ID || vars.VPC_SERVICE_ID }}
+    steps:
+      - name: Check existing deployment and required authorization
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -sS --max-time 12 --connect-timeout 6 -o /dev/null -w 'Existing VPC endpoint HTTP %{http_code}\n' https://eye-vps-vpc.magic616star666.workers.dev/notes/ || true
+          missing=0
+          for n in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID VPC_SERVICE_ID; do
+            if [[ -z "${!n}" ]]; then echo "::error::Missing repository secret or variable: $n"; missing=1; else echo "$n is configured"; fi
+          done
+          if (( missing )); then exit 1; fi
+          [[ "$CLOUDFLARE_ACCOUNT_ID" =~ ^[0-9a-fA-F]{32}$ ]]
+          [[ "$VPC_SERVICE_ID" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]
+      - name: Generate dedicated Worker and verify configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/eye-vpc"
+          cd "$RUNNER_TEMP/eye-vpc"
+          cat > vpc-worker.mjs <<'WORKER'
+          export default {
+            async fetch(request, env) {
+              const u = new URL(request.url);
+              if (request.method !== 'GET' && request.method !== 'HEAD') return new Response('GET/HEAD only', {status:405, headers:{Allow:'GET, HEAD'}});
+              if (!env.EYE_VPC_ORIGIN || typeof env.EYE_VPC_ORIGIN.fetch !== 'function') return new Response('VPC service binding missing', {status:503});
+              const origin = new URL('http://127.0.0.1:37045');
+              origin.pathname = u.pathname; origin.search = u.search;
+              const headers = new Headers({'Cache-Control':'no-cache'});
+              for (const name of ['accept','accept-language']) if (request.headers.has(name)) headers.set(name, request.headers.get(name));
+              try {
+                const res = await env.EYE_VPC_ORIGIN.fetch(new Request(origin, {method:request.method,headers,redirect:'manual'}));
+                const out = new Headers(res.headers);
+                out.delete('set-cookie'); out.set('Cache-Control','no-store'); out.set('X-Content-Type-Options','nosniff');
+                return new Response(request.method==='HEAD'?null:res.body,{status:res.status,headers:out});
+              } catch { return new Response('Private VPC origin unreachable', {status:502,headers:{'Cache-Control':'no-store'}}); }
+            }
+          };
+          WORKER
+          node --check vpc-worker.mjs
+          node --input-type=module -e 'import fs from "node:fs"; fs.writeFileSync("wrangler.json",JSON.stringify({name:"eye-vps-vpc",main:"vpc-worker.mjs",compatibility_date:"2026-12-16",workers_dev:true,vpc_services:[{binding:"EYE_VPC_ORIGIN",service_id:process.env.VPC_SERVICE_ID,remote:true}]}));'
+          npx --yes wrangler@latest deploy --config wrangler.json --dry-run
+      - name: Deploy only eye-vps-vpc
+        working-directory: ${{ runner.temp }}/eye-vpc
+        run: npx --yes wrangler@latest deploy --config wrangler.json
+      - name: Check public route (phone connector must be online)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for path in /notes/ /tech/; do
+            curl -sS --max-time 15 --connect-timeout 8 -o /dev/null -w "$path HTTP %{http_code}\n" "https://eye-vps-vpc.magic616star666.workers.dev$path" || echo "$path transport error"
+          done
