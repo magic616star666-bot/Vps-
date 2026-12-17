@@ -1,0 +1,62 @@
+name: EYE VPC read-only diagnosis
+on:
+  push:
+    branches: [eye-vpc-diagnostics]
+    paths: ['.github/workflows/eye-vpc-diagnostics.yml']
+permissions:
+  contents: read
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      VPC_ID: ${{ secrets.VPC_SERVICE_ID || vars.VPC_SERVICE_ID }}
+    steps:
+      - name: Inspect dedicated Worker and service without changes
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, json, urllib.request, urllib.error, re, time
+          token, account, service = (os.getenv(k, '') for k in ('CF_TOKEN','CF_ACCOUNT','VPC_ID'))
+          if not token or not re.fullmatch(r'[a-fA-F0-9]{32}', account) or not re.fullmatch(r'[a-fA-F0-9-]{36}', service):
+              print('Required saved credentials missing or invalid format'); raise SystemExit(1)
+          base='https://api.cloudflare.com/client/v4/accounts/'+account
+          def get(label,path):
+              try:
+                  req=urllib.request.Request(base+path,headers={'Authorization':'Bearer '+token,'Accept':'application/json'})
+                  with urllib.request.urlopen(req,timeout=15) as r: code=r.status; obj=json.load(r)
+              except urllib.error.HTTPError as e:
+                  code=e.code
+                  try: obj=json.load(e)
+                  except Exception: obj={}
+              except Exception as e:
+                  print(label,'transport error',type(e).__name__); return None
+              print(label,'HTTP',code,'success',obj.get('success'), 'error codes', [e.get('code') for e in obj.get('errors',[]) if isinstance(e.get('code'),int)])
+              return obj.get('result') if obj.get('success') else None
+          s=get('Worker settings','/workers/scripts/eye-vps-vpc/settings')
+          if isinstance(s,dict):
+              b=[x for x in s.get('bindings',[]) if x.get('name')=='EYE_VPC_ORIGIN']
+              print('VPC binding exists:',bool(b),'correct type:',any(x.get('type')=='vpc_service' for x in b),'matches saved VPC ID:',any(x.get('service_id')==service for x in b))
+          v=get('VPC service','/connectivity/directory/services/'+service)
+          if isinstance(v,dict):
+              h=v.get('host') or {}
+              print('Service name matches:',v.get('name')=='eye-vps-origin','HTTP type:',v.get('type')=='http','loopback IPv4:',h.get('ipv4')=='127.0.0.1','localhost hostname:',h.get('hostname')=='localhost','HTTP port 37045:',v.get('http_port')==37045)
+              tid=(h.get('network') or {}).get('tunnel_id','')
+              if re.fullmatch(r'[a-fA-F0-9-]{36}',tid):
+                  t=get('Configured tunnel','/cfd_tunnel/'+tid)
+                  if isinstance(t,dict):
+                      print('Dedicated tunnel name matches:',t.get('name')=='eye-vps-vpc','Tunnel status:',t.get('status') if t.get('status') in ('healthy','degraded','down','inactive') else 'unknown','Connections:',len(t.get('connections') or []))
+          url='https://eye-vps-vpc.magic616star666.workers.dev'
+          for p in ['/','/notes/','/project-0c9266d9-5066-4577-a0fd-e8d837131ffd/']:
+              try:
+                  req=urllib.request.Request(url+p+'?_eye_diag='+str(time.time_ns()),headers={'Cache-Control':'no-cache'})
+                  try: r=urllib.request.urlopen(req,timeout=15)
+                  except urllib.error.HTTPError as e: r=e
+                  with r:
+                      body=r.read(2048)
+                      proto=r.headers.get('X-Eye-Vpc-Protocol','')
+                      print('Public',p,'HTTP',r.code,'Protocol:',proto if proto in ('1','2','3') else 'absent','generic origin unreachable:',b'Private VPC origin unreachable' in body)
+              except Exception as e: print('Public',p,'transport error',type(e).__name__)
+          PY
