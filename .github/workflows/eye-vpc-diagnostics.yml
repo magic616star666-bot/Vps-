@@ -46,7 +46,10 @@ jobs:
           activation=get('Worker activation','/workers/scripts/eye-vps-vpc/subdomain')
           if isinstance(activation,dict): print('Worker enabled:',activation.get('enabled'))
           rows=get('Named tunnel list','/cfd_tunnel?name=eye-vps-vpc&is_deleted=false&per_page=100&page=1')
-          if isinstance(rows,list): print('Named active remote tunnels:',sum(x.get('name')=='eye-vps-vpc' and not x.get('deleted_at') and (x.get('remote_config') or x.get('config_src')=='cloudflare') for x in rows))
+          if isinstance(rows,list):
+              print('Named active remote tunnels:',sum(x.get('name')=='eye-vps-vpc' and not x.get('deleted_at') and (x.get('remote_config') or x.get('config_src')=='cloudflare') for x in rows))
+              for x in rows:
+                  if x.get('name')=='eye-vps-vpc' and re.fullmatch(r'[a-fA-F0-9-]{36}',str(x.get('id',''))): print('Named tunnel UUID:',x['id'])
           s=get('Worker settings','/workers/scripts/eye-vps-vpc/settings')
           if isinstance(s,dict):
               b=[x for x in s.get('bindings',[]) if x.get('name')=='EYE_VPC_ORIGIN']
@@ -57,6 +60,7 @@ jobs:
               print('Service name matches:',v.get('name')=='eye-vps-origin','HTTP type:',v.get('type')=='http','loopback IPv4:',h.get('ipv4')=='127.0.0.1','localhost hostname:',h.get('hostname')=='localhost','HTTP port 37045:',v.get('http_port')==37045)
               tid=(h.get('network') or {}).get('tunnel_id','')
               if re.fullmatch(r'[a-fA-F0-9-]{36}',tid):
+                  print('Expected dedicated tunnel UUID:',tid)
                   t=get('Configured tunnel','/cfd_tunnel/'+tid)
                   if isinstance(t,dict):
                       print('Dedicated tunnel name matches:',t.get('name')=='eye-vps-vpc','Tunnel status:',t.get('status') if t.get('status') in ('healthy','degraded','down','inactive') else 'unknown','Connections:',len(t.get('connections') or []))
