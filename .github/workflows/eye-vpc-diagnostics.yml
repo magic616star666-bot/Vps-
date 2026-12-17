@@ -48,15 +48,23 @@ jobs:
                   t=get('Configured tunnel','/cfd_tunnel/'+tid)
                   if isinstance(t,dict):
                       print('Dedicated tunnel name matches:',t.get('name')=='eye-vps-vpc','Tunnel status:',t.get('status') if t.get('status') in ('healthy','degraded','down','inactive') else 'unknown','Connections:',len(t.get('connections') or []))
+                  cfg=get('Tunnel configuration','/cfd_tunnel/'+tid+'/configurations')
+                  if isinstance(cfg,dict):
+                      config=cfg.get('config') or {}
+                      print('WARP routing enabled:',(config.get('warp-routing') or {}).get('enabled'),'Config version:',cfg.get('version'),'Ingress rules:',len(config.get('ingress') or []))
+                  con=get('Tunnel connections','/cfd_tunnel/'+tid+'/connections')
+                  if isinstance(con,list):
+                      for x in con:
+                          print('Connector version:',str(x.get('version','')) if re.fullmatch(r'[0-9.]{1,25}',str(x.get('version',''))) else 'unknown','Connection count:',len(x.get('conns') or x.get('connections') or []))
           url='https://eye-vps-vpc.magic616star666.workers.dev'
           for p in ['/','/notes/','/project-0c9266d9-5066-4577-a0fd-e8d837131ffd/']:
               try:
-                  req=urllib.request.Request(url+p+'?_eye_diag='+str(time.time_ns()),headers={'Cache-Control':'no-cache'})
+                  req=urllib.request.Request(url+p+'?_eye_diag='+str(time.time_ns()),headers={'Cache-Control':'no-cache','User-Agent':'curl/8.0'})
                   try: r=urllib.request.urlopen(req,timeout=15)
                   except urllib.error.HTTPError as e: r=e
                   with r:
                       body=r.read(2048)
                       proto=r.headers.get('X-Eye-Vpc-Protocol','')
-                      print('Public',p,'HTTP',r.code,'Protocol:',proto if proto in ('1','2','3') else 'absent','generic origin unreachable:',b'Private VPC origin unreachable' in body)
+                      print('Public',p,'HTTP',r.code,'Protocol:',proto if proto in ('1','2','3') else 'absent','generic origin unreachable:',b'Private VPC origin unreachable' in body,'Upstream code:',r.headers.get('X-Eye-Vpc-Error','absent'))
               except Exception as e: print('Public',p,'transport error',type(e).__name__)
           PY
