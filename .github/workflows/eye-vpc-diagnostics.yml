@@ -14,6 +14,37 @@ jobs:
       CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       VPC_ID: ${{ secrets.VPC_SERVICE_ID || vars.VPC_SERVICE_ID }}
     steps:
+      - name: Verify saved direct tunnel token identity (no credential output)
+        env:
+          TUNNEL_TOKEN: ${{ secrets.TUNNEL_TOKEN }}
+          CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
+          CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
+          CLOUDFLARED_TOKEN: ${{ secrets.CLOUDFLARED_TOKEN }}
+          EYE_TUNNEL_TOKEN: ${{ secrets.EYE_TUNNEL_TOKEN }}
+          EYE_VPC_TUNNEL_TOKEN: ${{ secrets.EYE_VPC_TUNNEL_TOKEN }}
+          VPC_TUNNEL_TOKEN: ${{ secrets.VPC_TUNNEL_TOKEN }}
+          CLOUD_FLARE_TUNNEL_TOKEN: ${{ secrets.CLOUD_FLARE_TUNNEL_TOKEN }}
+          CLOUDFLARE_CONNECTOR_TOKEN: ${{ secrets.CLOUDFLARE_CONNECTOR_TOKEN }}
+          CONNECTOR_TOKEN: ${{ secrets.CONNECTOR_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os, json, base64, re
+          expected='9964957b-da8e-444f-a95f-c0f6938b2c95'
+          names=["TUNNEL_TOKEN","CLOUDFLARE_TUNNEL_TOKEN","CF_TUNNEL_TOKEN","CLOUDFLARED_TOKEN","EYE_TUNNEL_TOKEN","EYE_VPC_TUNNEL_TOKEN","VPC_TUNNEL_TOKEN","CLOUD_FLARE_TUNNEL_TOKEN","CLOUDFLARE_CONNECTOR_TOKEN","CONNECTOR_TOKEN"]
+          found=0
+          for name in names:
+              raw=os.getenv(name,'').strip()
+              if not raw: continue
+              found+=1
+              try:
+                  if '--token ' in raw: raw=raw.split('--token ',1)[1].strip().strip('\"\'')
+                  if not re.fullmatch(r'[A-Za-z0-9+/=_-]+',raw): raise ValueError()
+                  obj=json.loads(base64.b64decode(raw+'='*(-len(raw)%4),altchars=b'-_',validate=True))
+                  secret=obj.get('s',''); secret=base64.b64decode(secret+'='*(-len(secret)%4),validate=True)
+                  print(name+': present; structure valid; tunnel matches='+str(obj.get('t')==expected)+'; account matches='+str(obj.get('a')==os.getenv('CF_ACCOUNT'))+'; secret length valid='+str(len(secret)==32))
+              except Exception: print(name+': present; not a valid direct connector token format')
+          print('Direct tunnel secret candidates present:',found)
+          PY
       - name: Inspect dedicated Worker and service without changes
         shell: bash
         run: |
