@@ -1,0 +1,63 @@
+name: Repair dedicated EYE VPC Worker
+on:
+  push:
+    branches: [eye-vpc-diagnostics]
+    paths: ['.github/workflows/eye-vpc-repair.yml']
+permissions:
+  contents: read
+jobs:
+  repair:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      VPC_SERVICE_ID: ${{ secrets.VPC_SERVICE_ID || vars.VPC_SERVICE_ID }}
+      WRANGLER_SEND_METRICS: 'false'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate dedicated target and existing settings
+        run: |
+          python3 - <<'PY'
+          import os,json,urllib.request
+          a=os.environ['CLOUDFLARE_ACCOUNT_ID']; s=os.environ['VPC_SERVICE_ID']; token=os.environ['CLOUDFLARE_API_TOKEN']
+          base='https://api.cloudflare.com/client/v4/accounts/'+a
+          def get(p):
+              with urllib.request.urlopen(urllib.request.Request(base+p,headers={'Authorization':'Bearer '+token}),timeout=15) as r: j=json.load(r)
+              if not j.get('success'): raise SystemExit('Cloudflare read failed')
+              return j['result']
+          settings=get('/workers/scripts/eye-vps-vpc/settings')
+          bindings=settings.get('bindings',[])
+          assert any(b.get('name')=='EYE_VPC_ORIGIN' and b.get('type')=='vpc_service' and b.get('service_id')==s for b in bindings), 'Existing VPC binding mismatch; stop'
+          assert all(b.get('name') in ('EYE_VPC_ORIGIN','EYE_SESSION_ORIGINS') for b in bindings), 'Unexpected binding; stop rather than replace'
+          v=get('/connectivity/directory/services/'+s)
+          assert v.get('name')=='eye-vps-origin' and v.get('type')=='http' and v.get('http_port')==37045 and v.get('host',{}).get('ipv4')=='127.0.0.1', 'Unexpected VPC service; stop'
+          assert not settings.get('compatibility_flags'), 'Unexpected compatibility flags; stop'
+          print('Existing dedicated binding and service verified; no tunnel changes')
+          config={'name':'eye-vps-vpc','main':'vpc-worker.mjs','compatibility_date':settings.get('compatibility_date') or '2026-12-16','workers_dev':True,'vpc_services':[{'binding':'EYE_VPC_ORIGIN','service_id':s,'remote':True}]}
+          with open('wrangler.json','w') as f: json.dump(config,f)
+          PY
+      - name: Test syntax and protocol before deployment
+        run: |
+          node --check vpc-worker.mjs
+          node --input-type=module <<'JS'
+          import worker from './vpc-worker.mjs';
+          import assert from 'node:assert/strict';
+          const base='https://eye-vps-vpc.magic616star666.workers.dev';
+          const env={EYE_VPC_ORIGIN:{fetch:async r=>{assert.equal(new URL(r.url).origin,'http://127.0.0.1:37045');return new Response('ok',{headers:{'Set-Cookie':'private=123'}})}}};
+          let r=await worker.fetch(new Request(base+'/'),env); assert.equal(r.status,200);assert.equal(r.headers.get('X-Eye-Vpc-Protocol'),'3');assert.equal(r.headers.has('Set-Cookie'),false);
+          r=await worker.fetch(new Request(base+'/project-12345678/api',{method:'PATCH',body:'{}'}),env);assert.equal(r.status,200);
+          r=await worker.fetch(new Request(base+'/'),{EYE_VPC_ORIGIN:{fetch:async()=>{throw Error('ProxyError: dns_error private secret')}}});assert.equal(r.status,502);assert.equal(r.headers.get('X-Eye-Vpc-Error'),'dns_error');assert.equal((await r.text()).includes('secret'),false);
+          r=await worker.fetch(new Request(base+'/'),{});assert.equal(r.status,503);
+          console.log('Protocol, bounded forwarding, cookie stripping, sanitized diagnostics checks PASS');
+          JS
+          npx --yes wrangler@4.174.0 deploy --config wrangler.json --dry-run --keep-vars
+      - name: Deploy only existing dedicated Worker
+        run: npx --yes wrangler@4.174.0 deploy --config wrangler.json --keep-vars
+      - name: Live gateway response (never claim PASS on 502)
+        run: |
+          for p in / /notes/; do
+            curl -sS --max-time 20 --connect-timeout 8 --proto '=https' -D /tmp/eye-head -o /tmp/eye-body -w "Public $p HTTP %{http_code}\n" "https://eye-vps-vpc.magic616star666.workers.dev$p?_eye_diag=$(date +%s)" || true
+            grep -Ei '^(x-eye-vpc-error|x-eye-vpc-protocol|x-eye-worker-build):' /tmp/eye-head || true
+          done
+          if grep -qi '^x-eye-vpc-protocol: 3' /tmp/eye-head; then echo 'Protocol 3 response observed'; else echo 'Origin verification incomplete'; fi
