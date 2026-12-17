@@ -1,0 +1,59 @@
+name: Deploy dedicated ATOMIC VPC transport
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/atomic-vpc-transport.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Prepare dedicated Worker
+        env:
+          VPC_SERVICE_ID: ${{ secrets.VPC_SERVICE_ID }}
+        run: |
+          set -eu
+          cat > vpc-worker.mjs <<'WORKER'
+          const API='/project-5129305b-41b3-4fd6-9f72-a1f30ff749a6/atomic/api/';
+          const MAX=1500000;
+          function fail(status,msg,allow){return new Response(msg,{status,headers:{'Cache-Control':'no-store','X-Content-Type-Options':'nosniff',...(allow?{Allow:allow}:{})}})}
+          export default {async fetch(request,env){
+           const u=new URL(request.url),method=request.method;
+           const atomic=u.pathname.startsWith(API)&&/^[a-zA-Z0-9-]+(?:\/[a-zA-Z0-9-]+)*$/.test(u.pathname.slice(API.length));
+           if(!['GET','HEAD'].includes(method)&&!(atomic&&method==='POST'))return fail(405,'Method not allowed',atomic?'GET, HEAD, POST':'GET, HEAD');
+           if(!env.EYE_VPC_ORIGIN||typeof env.EYE_VPC_ORIGIN.fetch!=='function')return fail(503,'VPC service binding missing');
+           const origin=new URL('http://127.0.0.1:37045');origin.pathname=u.pathname;origin.search=u.search;
+           const headers=new Headers({'Cache-Control':'no-cache'});
+           for(const name of ['accept','accept-language'])if(request.headers.has(name))headers.set(name,request.headers.get(name));
+           if(atomic&&request.headers.has('authorization'))headers.set('authorization',request.headers.get('authorization'));
+           let body;
+           if(method==='POST'){
+            if(!/^application\/json(?:\s*;|$)/i.test(request.headers.get('content-type')||''))return fail(415,'JSON required');
+            const declared=request.headers.get('content-length');if(declared!==null&&(!/^\d+$/.test(declared)||Number(declared)>MAX))return fail(413,'Request too large');
+            const chunks=[];let size=0;const reader=request.body?.getReader();
+            if(reader){try{while(true){const {done,value}=await reader.read();if(done)break;size+=value.byteLength;if(size>MAX){await reader.cancel();return fail(413,'Request too large');}chunks.push(value);}}catch{return fail(400,'Invalid body');}}
+            body=new Uint8Array(size);let pos=0;for(const c of chunks){body.set(c,pos);pos+=c.byteLength;}headers.set('content-type','application/json');
+           }
+           try{const res=await env.EYE_VPC_ORIGIN.fetch(new Request(origin,{method,headers,...(body?{body}:{}),redirect:'manual'}));const out=new Headers(res.headers);out.delete('set-cookie');out.set('Cache-Control','no-store');out.set('X-Content-Type-Options','nosniff');return new Response(method==='HEAD'?null:res.body,{status:res.status,headers:out});}catch{return fail(502,'Private VPC origin unreachable');}
+          }};
+          WORKER
+          node --check vpc-worker.mjs
+          node --input-type=module <<'CONFIG'
+          import fs from 'node:fs';
+          const id=process.env.VPC_SERVICE_ID;
+          if(!id || !/^[a-zA-Z0-9_-]{8,128}$/.test(id))throw Error('Missing or invalid VPC_SERVICE_ID secret');
+          fs.writeFileSync('wrangler.json',JSON.stringify({name:'eye-vps-vpc',main:'vpc-worker.mjs',compatibility_date:'2026-12-16',workers_dev:true,vpc_services:[{binding:'EYE_VPC_ORIGIN',service_id:id,remote:true}]}));
+          CONFIG
+      - name: Validate and deploy only eye-vps-vpc
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -eu
+          test -n "$CLOUDFLARE_API_TOKEN"
+          test -n "$CLOUDFLARE_ACCOUNT_ID"
+          npx --yes wrangler deploy --config wrangler.json --dry-run
+          npx --yes wrangler deploy --config wrangler.json
